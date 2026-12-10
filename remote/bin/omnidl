@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OMNI_HOME="$(cd "$SCRIPT_DIR/.." && pwd)"
+export OMNI_DL_HOME="${OMNI_DL_HOME:-$OMNI_HOME}"
+export PYTHONPATH="$OMNI_DL_HOME"
+export PATH="$OMNI_DL_HOME/bin:$OMNI_DL_HOME/.venv/bin:/usr/local/bin:/usr/bin:/bin"
+exec "$OMNI_DL_HOME/.venv/bin/python" -m app.cli "$@"
