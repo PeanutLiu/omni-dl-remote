@@ -8,9 +8,9 @@
 
 - **发分享链接或整段 App 口令即下载**：自动清洗分享文案提取真实 URL（保留小红书 `xsec_token` 等参数），所有请求内置防 SSRF 公网校验，**不经过任何第三方解析中转站**。
 - **全平台统一路由与多层降级**：
-  - **视频 / 音频**：YouTube（内置独立 Deno + 本地回环沙箱版 `bgutil-ytdlp-pot-provider` 解决 VPS 数据中心 IP 机器人校验）、B站、抖音、TikTok、快手、Twitch、Vimeo、Facebook、SoundCloud、小宇宙等 1700+ 站点。
+  - **视频 / 音频**：YouTube（内置独立 Deno + 本地回环沙箱版 `bgutil-ytdlp-pot-provider` 解决 VPS 数据中心 IP 机器人校验）、B站（`yt-dlp` 优先，遇数据中心 412 风控时单条/分 P 自动切换官方匿名 `buvid` + `html5 playurl` 原生回退，无需登录 Cookie）、抖音、TikTok、快手、Twitch、Vimeo、Facebook、SoundCloud、小宇宙等 1700+ 站点。
   - **Spotify 单曲**：仅读取 Spotify 公开页面的标题与艺人元数据，通过 `yt-dlp` 匹配公开 YouTube 音轨转 MP3 并写入 ID3 标签（不登录、不解密 Spotify 音频流）。
-  - **多图 / 图集 / 实况图**：小红书（原生无水印视频 + 图文原图 + 实况图短视频 + 文案）、X/Twitter（多图 + 视频 + 文案）、Instagram、Pixiv、Pinterest、Reddit、微博、Tumblr（`gallery-dl` + `yt-dlp` 双引擎兜底）。
+  - **多图 / 图集 / 实况图**：小红书（原生无水印视频 + 图文原图 + 实况图短视频 + 文案；支持 `rednote.com` 官方域与桌面/手机 UA 自动回退，Cookie 严格隔离不外泄至 `rednote.com` 及 CDN）、X/Twitter（多图 + 视频 + 文案）、Instagram、Pixiv、Pinterest、Reddit、微博、Tumblr（`gallery-dl` + `yt-dlp` 双引擎兜底）。
   - **长文章 / 通用网页**：微信公众号文章（`wxfetch` 导出 Markdown + 正文全部原图并同步重写图片引用）、知乎与任意文章网页（`trafilatura` 正文提取为 Markdown）、静态媒体直链下载。
   - **显式例外边界**：微信视频号采用加密流机制，远端无头服务器秒返 `WECHAT_CHANNELS_LOCAL_REQUIRED`，避免死循环撞风控。
 - **完全不打包、同前缀散开平铺**：所有单文件与多图文件均统一按 `YYYYMMDD_HHMMSS_<平台>_<清洗标题>_<短ID>[_序号].<ext>` 平铺进同一个 Google Drive 目标文件夹（默认 `MyDownloads`），既支持云盘直接预览每张原图，又让同一条分享链接的产物紧邻排序、永不重名覆盖。

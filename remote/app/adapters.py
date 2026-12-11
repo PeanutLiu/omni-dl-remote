@@ -9,7 +9,8 @@
 - 图集优先平台（X/Twitter, Instagram, Pixiv, Pinterest, Tumblr, Reddit, Weibo）：
   优先 gallery-dl（多图/轮播/视频）-> 失败回退 yt-dlp
 - 视频/音频优先平台（YouTube, B站, TikTok, 快手, Twitch, Vimeo, Facebook, SoundCloud, 小宇宙等）：
-  优先 yt-dlp（内建 Deno + 本地回环 bgutil YouTube PO Token + curl_cffi + ffmpeg）-> 失败回退 gallery-dl
+  优先 yt-dlp（内建 Deno + 本地回环 bgutil YouTube PO Token + curl_cffi + ffmpeg）-> 失败回退 gallery-dl；
+  B 站额外支持匿名 buvid + html5 playurl 原生官方回退（防 412）
 - 静态直链文件：防 SSRF 校验 + 流式直下（带体积上限与 HTML 伪装拦截）
 - 通用网页/知乎：yt-dlp -> gallery-dl -> 静态页面 <video>/<og:video> -> trafilatura 提取正文 Markdown
 """
@@ -27,7 +28,7 @@ import subprocess
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import (
     BIN_DIR,
@@ -59,6 +60,19 @@ GALLERY_FIRST_PLATFORMS: frozenset[str] = frozenset(
 )
 ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h"})
 
+# B 站官方域名白名单（仅直连官方域与自有 CDN，绝不经过第三方解析站）
+BILIBILI_SHORT_DOMAIN_SUFFIXES: tuple[str, ...] = ("b23.tv", "bili2233.cn")
+BILIBILI_OFFICIAL_PAGE_SUFFIXES: tuple[str, ...] = ("bilibili.com", "b23.tv", "bili2233.cn")
+BILIBILI_OFFICIAL_API_SUFFIXES: tuple[str, ...] = ("bilibili.com",)
+BILIBILI_OFFICIAL_MEDIA_SUFFIXES: tuple[str, ...] = (
+    "bilivideo.com",
+    "bilivideo.cn",
+    "bilivideo.net",
+    "hdslb.com",
+    "acgvideo.com",
+    "bilibili.com",
+)
+
 
 class LocalRequiredError(RuntimeError):
     """远端无头服务器物理不可直下，需改由本机处理的明确异常。"""
@@ -75,6 +89,101 @@ class _PublicOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
         validate_public_url(resolved)
         return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁用自动重定向，用于短链逐跳解析 Location（避免跟随到易触发 412 的落地网页）。"""
+
+    def _return_response(self, req, fp, code, msg, headers):
+        return fp
+
+    http_error_301 = _return_response
+    http_error_302 = _return_response
+    http_error_303 = _return_response
+    http_error_307 = _return_response
+    http_error_308 = _return_response
+
+
+class _DomainRestrictedRedirectHandler(_PublicOnlyRedirectHandler):
+    """同时校验重定向目标为公网地址且位于指定官方域名白名单内，并在跳出 API 域时剔除 Cookie。"""
+
+    def __init__(
+        self,
+        validator: Callable[[str], bool],
+        kind: str,
+        *,
+        cookie_validator: Callable[[str], bool] | None = None,
+    ) -> None:
+        super().__init__()
+        self._validator = validator
+        self._kind = kind
+        self._cookie_validator = cookie_validator
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not self._validator(resolved):
+            raise OfficialDomainError(f"拒绝{self._kind}重定向到非官方域名: {resolved}")
+        next_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if next_req is not None and (self._cookie_validator is None or not self._cookie_validator(resolved)):
+            next_req.remove_header("Cookie")
+        return next_req
+
+
+def _host_matches_suffixes(hostname: str | None, suffixes: tuple[str, ...]) -> bool:
+    if not hostname:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    return bool(host) and any(host == s or host.endswith(f".{s}") for s in suffixes)
+
+
+def _is_official_bilibili_page_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+    except Exception:
+        return False
+    return parsed.scheme.lower() in {"http", "https"} and _host_matches_suffixes(
+        parsed.hostname, BILIBILI_OFFICIAL_PAGE_SUFFIXES
+    )
+
+
+def _is_official_bilibili_api_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+    except Exception:
+        return False
+    return parsed.scheme.lower() == "https" and _host_matches_suffixes(
+        parsed.hostname, BILIBILI_OFFICIAL_API_SUFFIXES
+    )
+
+
+def _is_official_bilibili_media_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+    except Exception:
+        return False
+    return parsed.scheme.lower() in {"http", "https"} and _host_matches_suffixes(
+        parsed.hostname, BILIBILI_OFFICIAL_MEDIA_SUFFIXES
+    )
+
+
+def _build_bilibili_opener(
+    *,
+    proxy: str | None = None,
+    validator: Callable[[str], bool] | None = None,
+    kind: str = "页面",
+    follow_redirects: bool = True,
+    cookie_validator: Callable[[str], bool] | None = None,
+) -> urllib.request.OpenerDirector:
+    handlers: list[urllib.request.BaseHandler] = []
+    if not follow_redirects:
+        handlers.append(_NoRedirectHandler())
+    elif validator is not None:
+        handlers.append(_DomainRestrictedRedirectHandler(validator, kind, cookie_validator=cookie_validator))
+    else:
+        handlers.append(_PublicOnlyRedirectHandler())
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener(*handlers)
 
 
 def validate_proxy_url(proxy: str | None) -> str | None:
@@ -463,6 +572,300 @@ def _download_douyin_ssr(url: str, work_dir: Path, *, proxy: str | None = None) 
         "role_hints": role_hints,
         "warnings": [],
     }
+
+
+def _resolve_bilibili_url(url: str, *, proxy: str | None = None) -> str:
+    """解析 b23.tv / bili2233.cn 短链至 bilibili.com 官方地址（逐跳校验 SSRF 与官方域名，不访问落地网页）。"""
+    cur_url = url.strip()
+    validate_public_url(cur_url)
+    if not _is_official_bilibili_page_url(cur_url):
+        raise OfficialDomainError(f"拒绝非 B 站官方链接: {cur_url}")
+
+    parsed = urllib.parse.urlsplit(cur_url)
+    if not _host_matches_suffixes(parsed.hostname, BILIBILI_SHORT_DOMAIN_SUFFIXES):
+        return cur_url
+
+    opener = _build_bilibili_opener(proxy=proxy, kind="短链", follow_redirects=False)
+    for _ in range(5):
+        req = urllib.request.Request(cur_url, headers={"User-Agent": DESKTOP_UA})
+        with opener.open(req, timeout=15) as resp:
+            loc = resp.headers.get("Location")
+            status = getattr(resp, "status", None) or getattr(resp, "code", None)
+        if not loc or (status is not None and int(status) not in {301, 302, 303, 307, 308}):
+            break
+        next_url = urllib.parse.urljoin(cur_url, loc.strip())
+        validate_public_url(next_url)
+        if not _is_official_bilibili_page_url(next_url):
+            raise OfficialDomainError(f"拒绝 B 站短链重定向到非官方域名: {next_url}")
+        cur_url = next_url
+        next_host = urllib.parse.urlsplit(cur_url).hostname
+        if _host_matches_suffixes(next_host, BILIBILI_OFFICIAL_API_SUFFIXES):
+            return cur_url
+
+    final_host = urllib.parse.urlsplit(cur_url).hostname
+    if not _host_matches_suffixes(final_host, BILIBILI_OFFICIAL_API_SUFFIXES):
+        raise RuntimeError(f"B 站短链未跳转到 bilibili.com 官方地址: {cur_url}")
+    return cur_url
+
+
+def _parse_bilibili_target(url: str) -> tuple[str | None, str | None, int]:
+    """从 bilibili.com 链接提取 (bvid, aid, page_num)，默认单条第 1 P。"""
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path or ""
+
+    bvid: str | None = None
+    aid: str | None = None
+    for pat in (
+        r"/(?:video|s/video)/(BV[0-9A-Za-z]{8,16})(?:/|$)",
+        r"\b(BV[0-9A-Za-z]{8,16})\b",
+    ):
+        m = re.search(pat, path)
+        if m:
+            bvid = m.group(1)
+            break
+
+    if not bvid:
+        m_av = re.search(r"/(?:video|s/video)/av(\d+)(?:/|$)", path, re.I)
+        if m_av:
+            aid = m_av.group(1)
+
+    page_num = 1
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    p_vals = qs.get("p")
+    if p_vals and p_vals[0].isdigit():
+        val = int(p_vals[0])
+        if val >= 1:
+            page_num = val
+
+    return bvid, aid, page_num
+
+
+def _bilibili_api_get_json(
+    api_opener: urllib.request.OpenerDirector,
+    api_url: str,
+    *,
+    referer: str = "https://www.bilibili.com/",
+    buvid_cookie: str | None = None,
+    timeout: int = 20,
+) -> dict[str, Any]:
+    """向 B 站 HTTPS 官方 API 发起 GET 并解析 JSON（不读取任何本地登录 Cookie）。"""
+    if not _is_official_bilibili_api_url(api_url):
+        raise OfficialDomainError(f"拒绝访问非 B 站官方 HTTPS API: {api_url}")
+    validate_public_url(api_url)
+    headers = {
+        "User-Agent": DESKTOP_UA,
+        "Referer": referer,
+        "Accept": "application/json, text/plain, */*",
+    }
+    if buvid_cookie:
+        headers["Cookie"] = buvid_cookie
+    req = urllib.request.Request(api_url, headers=headers)
+    with api_opener.open(req, timeout=timeout) as resp:
+        raw = resp.read(MAX_HTML_BYTES).decode("utf-8", errors="replace")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"B 站 API 返回非 JSON 响应 ({api_url}): {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"B 站 API 响应格式异常: {api_url}")
+    return data
+
+
+def _download_bilibili_html5(
+    url: str,
+    work_dir: Path,
+    *,
+    quality: int | None = None,
+    proxy: str | None = None,
+) -> dict[str, Any]:
+    """B 站匿名 buvid + html5 playurl 原生官方回退（仅单条/单分 P，纯匿名设备标识，防 412）。"""
+    resolved_url = _resolve_bilibili_url(url, proxy=proxy)
+    bvid, aid, page_num = _parse_bilibili_target(resolved_url)
+    if not bvid and not aid:
+        raise RuntimeError(f"未能从 B 站链接提取 BV/av 号: {resolved_url}")
+
+    api_opener = _build_bilibili_opener(
+        proxy=proxy,
+        validator=_is_official_bilibili_api_url,
+        kind="API",
+        follow_redirects=True,
+        cookie_validator=_is_official_bilibili_api_url,
+    )
+
+    # 1. 从官方 finger/spi 获取匿名设备标识 b_3 / b_4（非登录态 Cookie）
+    spi_resp = _bilibili_api_get_json(api_opener, "https://api.bilibili.com/x/frontend/finger/spi")
+    if spi_resp.get("code") != 0 or not isinstance(spi_resp.get("data"), dict):
+        raise RuntimeError(f"获取 B 站匿名 buvid 失败: code={spi_resp.get('code')}")
+    spi_data = spi_resp["data"]
+    b3 = re.sub(r"[\r\n;\s]+", "", str(spi_data.get("b_3") or ""))
+    b4 = re.sub(r"[\r\n;\s]+", "", str(spi_data.get("b_4") or ""))
+    cookie_parts = [p for p in (f"buvid3={b3}" if b3 else "", f"buvid4={b4}" if b4 else "") if p]
+    if not cookie_parts:
+        raise RuntimeError("B 站 finger/spi 未返回有效的 b_3/b_4")
+    buvid_cookie = "; ".join(cookie_parts)
+
+    # 2. 调用 view API 获取视频标题、作者与对应分 P 的 cid
+    view_query = urllib.parse.urlencode({"bvid": bvid} if bvid else {"aid": aid})
+    view_resp = _bilibili_api_get_json(
+        api_opener,
+        f"https://api.bilibili.com/x/web-interface/view?{view_query}",
+        buvid_cookie=buvid_cookie,
+    )
+    if view_resp.get("code") != 0 or not isinstance(view_resp.get("data"), dict):
+        raise RuntimeError(f"获取 B 站视频元信息失败: code={view_resp.get('code')}, msg={view_resp.get('message')}")
+    vdata = view_resp["data"]
+
+    bvid = str(vdata.get("bvid") or bvid or "").strip()
+    if not bvid:
+        raise RuntimeError("B 站 view API 未返回有效 BV 号")
+    title = str(vdata.get("title") or "").strip() or bvid
+    owner = vdata.get("owner") if isinstance(vdata.get("owner"), dict) else {}
+    author = str(owner.get("name") or "").strip()
+
+    cid: int | None = None
+    part_title = ""
+    pages = vdata.get("pages") if isinstance(vdata.get("pages"), list) else []
+    if not pages:
+        try:
+            pl_resp = _bilibili_api_get_json(
+                api_opener,
+                f"https://api.bilibili.com/x/player/pagelist?{urllib.parse.urlencode({'bvid': bvid})}",
+                buvid_cookie=buvid_cookie,
+            )
+            if pl_resp.get("code") == 0 and isinstance(pl_resp.get("data"), list):
+                pages = pl_resp["data"]
+        except Exception:
+            pages = []
+
+    if pages:
+        matched = next((p for p in pages if isinstance(p, dict) and p.get("page") == page_num), None)
+        if matched is None and 1 <= page_num <= len(pages) and isinstance(pages[page_num - 1], dict):
+            matched = pages[page_num - 1]
+        if matched is None:
+            raise RuntimeError(f"B 站分 P 超出范围: p={page_num}, 总分 P={len(pages)}")
+        raw_cid = matched.get("cid")
+        if raw_cid is not None:
+            cid = int(raw_cid)
+        part_title = str(matched.get("part") or "").strip()
+    elif page_num == 1 and vdata.get("cid") is not None:
+        cid = int(vdata["cid"])
+
+    if not cid:
+        raise RuntimeError(f"未能获取 B 站视频 cid (bvid={bvid}, p={page_num})")
+
+    if len(pages) > 1 and page_num > 1 and part_title and part_title != title:
+        title = f"{title}_P{page_num}_{part_title}"
+
+    # 3. 请求 html5 playurl 获取 mp4 合流下载地址
+    if quality is None:
+        qn = 80
+    elif quality <= 360:
+        qn = 16
+    elif quality <= 480:
+        qn = 32
+    elif quality <= 720:
+        qn = 64
+    else:
+        qn = 80
+
+    play_params = urllib.parse.urlencode(
+        {
+            "bvid": bvid,
+            "cid": cid,
+            "qn": qn,
+            "platform": "html5",
+            "high_quality": 1,
+        }
+    )
+    play_resp = _bilibili_api_get_json(
+        api_opener,
+        f"https://api.bilibili.com/x/player/playurl?{play_params}",
+        referer=f"https://www.bilibili.com/video/{bvid}",
+        buvid_cookie=buvid_cookie,
+    )
+    if play_resp.get("code") != 0 or not isinstance(play_resp.get("data"), dict):
+        raise RuntimeError(f"获取 B 站 html5 playurl 失败: code={play_resp.get('code')}, msg={play_resp.get('message')}")
+    durl_list = play_resp["data"].get("durl")
+    if not isinstance(durl_list, list) or not durl_list or not isinstance(durl_list[0], dict):
+        raise RuntimeError("B 站 html5 playurl 未返回有效 durl 媒体地址")
+
+    warnings: list[str] = []
+    if len(durl_list) > 1:
+        warnings.append(f"B 站 html5 durl 返回 {len(durl_list)} 段，原生回退仅下载首段")
+
+    first_seg = durl_list[0]
+    candidate_urls: list[str] = []
+    for raw_u in [first_seg.get("url"), *(first_seg.get("backup_url") or [])]:
+        if isinstance(raw_u, str):
+            u = raw_u.strip()
+            if u and u not in candidate_urls:
+                candidate_urls.append(u)
+    if not candidate_urls:
+        raise RuntimeError("B 站 html5 playurl durl[0] 缺少可用下载地址")
+
+    # 4. 校验官方 CDN 域名并流式下载到沙箱目录（媒体请求不携带任何 Cookie）
+    dl_dir = work_dir / "bilibili_html5"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"{bvid}_p{page_num}" if page_num > 1 else bvid
+    out_path = dl_dir / f"{stem}.mp4"
+    max_bytes = MAX_SINGLE_FILE_MB * 1024 * 1024
+    media_opener = _build_bilibili_opener(
+        proxy=proxy,
+        validator=_is_official_bilibili_media_url,
+        kind="媒体",
+        follow_redirects=True,
+        cookie_validator=None,
+    )
+
+    dl_errors: list[str] = []
+    saw_official_candidate = False
+    for cand in candidate_urls:
+        if not _is_official_bilibili_media_url(cand):
+            dl_errors.append(f"非官方 CDN 域已跳过: {cand}")
+            continue
+        saw_official_candidate = True
+        try:
+            validate_public_url(cand)
+            dl_req = urllib.request.Request(
+                cand,
+                headers={"User-Agent": DESKTOP_UA, "Referer": "https://www.bilibili.com/"},
+            )
+            with media_opener.open(dl_req, timeout=180) as resp:
+                ct = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ct in {"text/html", "application/xhtml+xml", "application/json", "text/plain"}:
+                    raise RuntimeError(f"媒体地址返回非视频内容 ({ct})")
+                raw_cl = (resp.headers.get("Content-Length") or "").strip()
+                expected_len = int(raw_cl) if raw_cl.isdigit() and int(raw_cl) > 0 else None
+                if expected_len is not None and expected_len > max_bytes:
+                    raise RuntimeError(f"视频体积超过单文件上限 ({MAX_SINGLE_FILE_MB} MB)")
+                written = _stream_response_to_file(resp, out_path, max_bytes=max_bytes)
+            if written <= 1024:
+                out_path.unlink(missing_ok=True)
+                raise RuntimeError(f"下载文件异常过小 ({written} bytes)")
+            if expected_len is not None and written != expected_len:
+                out_path.unlink(missing_ok=True)
+                raise RuntimeError(f"下载不完整 ({written}/{expected_len} bytes)")
+            return {
+                "platform": "bilibili",
+                "item_id": bvid,
+                "title": title,
+                "author": author,
+                "content_type": "video",
+                "strategy": "bilibili_html5_native",
+                "files": [out_path],
+                "role_hints": {out_path: "video"},
+                "warnings": warnings,
+            }
+        except (OfficialDomainError, UnsafeUrlError):
+            out_path.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            out_path.unlink(missing_ok=True)
+            dl_errors.append(str(exc))
+
+    if not saw_official_candidate:
+        raise OfficialDomainError("B 站 playurl 返回的全部下载地址均不在官方 CDN 白名单内")
+    raise RuntimeError("B 站 html5 媒体下载失败: " + " | ".join(dl_errors))
 
 
 def _download_wechat_article(url: str, work_dir: Path, *, proxy: str | None = None) -> dict[str, Any]:
@@ -858,6 +1261,24 @@ def dispatch_download(
             except Exception as exc:
                 errors.append(str(exc))
         raise RuntimeError("知乎抓取失败: " + " | ".join(errors))
+
+    if platform == "bilibili":
+        for fn in (
+            lambda: _run_ytdlp(url, platform, work_dir, quality=quality, audio=audio, subs=subs, playlist=playlist, items=items, proxy=safe_proxy),
+            lambda: _run_gallery_dl(url, platform, work_dir, proxy=safe_proxy),
+        ):
+            try:
+                return fn()
+            except Exception as exc:
+                errors.append(str(exc))
+        if not (audio or subs or playlist):
+            try:
+                return _download_bilibili_html5(url, work_dir, quality=quality, proxy=safe_proxy)
+            except (OfficialDomainError, UnsafeUrlError):
+                raise
+            except Exception as exc:
+                errors.append(f"bilibili_html5_native: {exc}")
+        raise RuntimeError("B 站下载失败: " + " | ".join(errors))
 
     for fn in (
         lambda: _run_ytdlp(url, platform, work_dir, quality=quality, audio=audio, subs=subs, playlist=playlist, items=items, proxy=safe_proxy),

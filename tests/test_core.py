@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import base64
+import io
+import json
 import sys
 import tempfile
 import unittest
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "remote"))
@@ -238,6 +243,272 @@ class TestOmniCore(unittest.TestCase):
         # 7. 提取最末 JSON（容忍 MOTD 含 `{` 杂音）
         noisy = 'Welcome {motd}\n{"status": "done", "ok": true}\n'
         self.assertEqual(omni_remote._extract_last_json_object(noisy), {"status": "done", "ok": True})
+
+    def test_xhs_mobile_fallback_and_rednote_cookie_isolation(self) -> None:
+        # 1. rednote.com 属于官方页面域，但严禁携带登录 Cookie
+        rednote_url = "https://www.rednote.com/discovery/item/65a1b2c3000000001e099999"
+        self.assertTrue(xhs_native.is_official_xhs_page_url(rednote_url))
+        self.assertFalse(xhs_native.is_cookie_eligible_xhs_url(rednote_url))
+
+        handler = xhs_native._OfficialOnlyRedirectHandler(xhs_native.is_official_xhs_page_url, "页面")
+        orig_req = urllib.request.Request(
+            "https://www.xiaohongshu.com/explore/65a1b2c3000000001e099999",
+            headers={"Cookie": "web_session=SECRET"},
+        )
+        next_req = handler.redirect_request(orig_req, None, 302, "Found", {}, rednote_url)
+        self.assertIsNotNone(next_req)
+        self.assertIsNone(next_req.get_header("Cookie"))
+
+        # 2. 桌面 UA 命中 rednote 登录页（含 __INITIAL_STATE__ 但无笔记数据）时自动回退手机 UA 并用主站 Referer 下媒体
+        login_html = (
+            "<html><title>登录 - rednote</title>"
+            "<script>window.__INITIAL_STATE__={\"global\":{\"lang\":\"zh\"}}</script></html>"
+        ).encode("utf-8")
+        note_state = {
+            "noteData": {
+                "data": {
+                    "noteData": {
+                        "noteId": "65a1b2c3000000001e099999",
+                        "title": "测试视频笔记",
+                        "desc": "测试正文",
+                        "type": "video",
+                        "user": {"nickname": "测试作者"},
+                        "video": {
+                            "consumer": {
+                                "originVideoKey": "spectrum/demo_key_123"
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        mobile_html = (
+            "<html><title>测试视频笔记 - rednote</title>"
+            f"<script>window.__INITIAL_STATE__={json.dumps(note_state, ensure_ascii=False)}</script></html>"
+        ).encode("utf-8")
+
+        class _FakeResp:
+            def __init__(self, final_url: str, data: bytes, content_type: str = "text/html") -> None:
+                self._url = final_url
+                self._bio = io.BytesIO(data)
+                self.headers = {"Content-Type": content_type}
+
+            def geturl(self) -> str:
+                return self._url
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        seen_page_uas: list[str] = []
+        seen_media_referers: list[str] = []
+
+        class _FakeOpener:
+            def __init__(self, kind: str) -> None:
+                self.kind = kind
+
+            def open(self, req: urllib.request.Request, timeout: int = 20):
+                ua = req.get_header("User-agent") or ""
+                if self.kind == "短链":
+                    return _FakeResp(rednote_url + "?xsec_token=DEMO", b"")
+                if self.kind == "页面":
+                    seen_page_uas.append(ua)
+                    if ua == xhs_native.DESKTOP_UA:
+                        return _FakeResp("https://www.rednote.com/login?redirectPath=foo", login_html)
+                    return _FakeResp(rednote_url + "?xsec_token=DEMO", mobile_html)
+                if self.kind == "媒体":
+                    seen_media_referers.append(req.get_header("Referer") or "")
+                    return _FakeResp(req.full_url, b"FAKE_MOV_BYTES", content_type="video/quicktime")
+                raise AssertionError(f"unexpected kind: {self.kind}")
+
+        def _fake_build_opener(*, proxy=None, validator=None, kind="页面", cookiejar=None):
+            return _FakeOpener(kind)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(xhs_native, "_build_opener", side_effect=_fake_build_opener):
+            res = xhs_native.download_xiaohongshu("https://xhslink.com/o/DemoShort", Path(td))
+            self.assertEqual(res["item_id"], "65a1b2c3000000001e099999")
+            self.assertEqual(res["title"], "测试视频笔记")
+            self.assertEqual(res["content_type"], "video")
+            self.assertEqual(seen_page_uas, [xhs_native.DESKTOP_UA, xhs_native.MOBILE_UA])
+            self.assertEqual(seen_media_referers, ["https://www.xiaohongshu.com/"])
+            self.assertEqual(len(res["files"]), 1)
+            self.assertEqual(res["files"][0].suffix, ".mov")
+
+    def test_bilibili_html5_native_fallback_and_domain_guards(self) -> None:
+        # 1. 官方域名与重定向安全护栏校验
+        self.assertTrue(adapters._is_official_bilibili_page_url("https://b23.tv/DemoBili02"))
+        self.assertTrue(adapters._is_official_bilibili_page_url("https://www.bilibili.com/video/BV1DemoTest99"))
+        self.assertFalse(adapters._is_official_bilibili_page_url("https://evil-bilibili.com/video/BV1DemoTest99"))
+        self.assertTrue(adapters._is_official_bilibili_media_url("https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/demo.mp4"))
+        self.assertFalse(adapters._is_official_bilibili_media_url("https://cdn.evil.example/demo.mp4"))
+
+        redir_handler = adapters._DomainRestrictedRedirectHandler(
+            adapters._is_official_bilibili_media_url,
+            "媒体",
+            cookie_validator=None,
+        )
+        orig_req = urllib.request.Request(
+            "https://upos-sz-mirrorcosov.bilivideo.com/a.mp4",
+            headers={"Cookie": "buvid3=SHOULD_STRIP"},
+        )
+        with mock.patch.object(adapters, "validate_public_url"):
+            next_req = redir_handler.redirect_request(
+                orig_req, None, 302, "Found", {}, "https://upos-sz-mirrorali.bilivideo.com/b.mp4"
+            )
+            self.assertIsNotNone(next_req)
+            self.assertIsNone(next_req.get_header("Cookie"))
+            with self.assertRaises(xhs_native.OfficialDomainError):
+                redir_handler.redirect_request(
+                    orig_req, None, 302, "Found", {}, "https://evil.example/hijack.mp4"
+                )
+
+        # 2. 目标解析（含分 P）
+        self.assertEqual(
+            adapters._parse_bilibili_target("https://www.bilibili.com/video/BV1DemoTest99?p=2&vd_source=abc"),
+            ("BV1DemoTest99", None, 2),
+        )
+        self.assertEqual(
+            adapters._parse_bilibili_target("https://www.bilibili.com/video/BV1DemoTest99"),
+            ("BV1DemoTest99", None, 1),
+        )
+
+        class _FakeResp:
+            def __init__(
+                self,
+                data: bytes = b"",
+                *,
+                status: int = 200,
+                headers: dict[str, str] | None = None,
+                final_url: str = "",
+            ) -> None:
+                self._bio = io.BytesIO(data)
+                self.status = status
+                self.headers = headers or {}
+                self._url = final_url
+
+            def geturl(self) -> str:
+                return self._url
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 3. 短链跳转到非官方域必须被拦截
+        class _EvilShortOpener:
+            def open(self, req: urllib.request.Request, timeout: int = 15):
+                return _FakeResp(
+                    status=302,
+                    headers={"Location": "https://evil.example/video/BV1DemoTest99"},
+                )
+
+        with (
+            mock.patch.object(adapters, "validate_public_url"),
+            mock.patch.object(adapters, "_build_bilibili_opener", return_value=_EvilShortOpener()),
+        ):
+            with self.assertRaises(xhs_native.OfficialDomainError):
+                adapters._resolve_bilibili_url("https://b23.tv/BadShort")
+
+        # 4. 完整匿名回退链路：b23.tv 302 -> spi -> view(?p=2) -> html5 playurl(backup_url 切换) -> 流式 mp4
+        seen_api_cookies: list[str | None] = []
+        seen_media_reqs: list[tuple[str, str | None, str | None]] = []
+        seen_playurl_cids: list[str] = []
+        fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048
+
+        class _FakeBiliOpener:
+            def __init__(self, kind: str) -> None:
+                self.kind = kind
+
+            def open(self, req: urllib.request.Request, timeout: int = 20):
+                u = req.full_url
+                if self.kind == "短链":
+                    return _FakeResp(
+                        status=302,
+                        headers={"Location": "https://www.bilibili.com/video/BV1DemoTest99?p=2&share_source=copy"},
+                    )
+                if self.kind == "API":
+                    if "finger/spi" in u:
+                        payload = {"code": 0, "data": {"b_3": "B3_DEMO_INFOC", "b_4": "B4_DEMO_VAL"}}
+                        return _FakeResp(json.dumps(payload).encode("utf-8"))
+                    seen_api_cookies.append(req.get_header("Cookie"))
+                    if "web-interface/view" in u:
+                        payload = {
+                            "code": 0,
+                            "data": {
+                                "bvid": "BV1DemoTest99",
+                                "title": "测试主标题",
+                                "owner": {"name": "测试UP主"},
+                                "cid": 111,
+                                "pages": [
+                                    {"page": 1, "cid": 111, "part": "第一集"},
+                                    {"page": 2, "cid": 222, "part": "第二集"},
+                                ],
+                            },
+                        }
+                        return _FakeResp(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+                    if "player/playurl" in u:
+                        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(u).query)
+                        seen_playurl_cids.extend(qs.get("cid", []))
+                        payload = {
+                            "code": 0,
+                            "data": {
+                                "quality": 64,
+                                "format": "mp4720",
+                                "durl": [
+                                    {
+                                        "url": "https://upos-sz-mirrorcosov.bilivideo.com/primary.mp4",
+                                        "backup_url": [
+                                            "https://upos-sz-mirrorali.bilivideo.com/backup.mp4",
+                                        ],
+                                    }
+                                ],
+                            },
+                        }
+                        return _FakeResp(json.dumps(payload).encode("utf-8"))
+                if self.kind == "媒体":
+                    seen_media_reqs.append((u, req.get_header("Referer"), req.get_header("Cookie")))
+                    if "primary.mp4" in u:
+                        raise RuntimeError("模拟主节点超时")
+                    return _FakeResp(
+                        fake_mp4,
+                        headers={"Content-Type": "video/mp4", "Content-Length": str(len(fake_mp4))},
+                        final_url=u,
+                    )
+                raise AssertionError(f"unexpected request: kind={self.kind}, url={u}")
+
+        def _fake_build_bili_opener(*, proxy=None, validator=None, kind="页面", follow_redirects=True, cookie_validator=None):
+            return _FakeBiliOpener(kind)
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(adapters, "validate_public_url"),
+            mock.patch.object(adapters, "_build_bilibili_opener", side_effect=_fake_build_bili_opener),
+            mock.patch.object(adapters, "_run_ytdlp", side_effect=RuntimeError("HTTP Error 412")),
+            mock.patch.object(adapters, "_run_gallery_dl", side_effect=RuntimeError("Unsupported URL")),
+        ):
+            res = adapters.dispatch_download("https://b23.tv/DemoBili02", "bilibili", Path(td))
+            self.assertEqual(res["platform"], "bilibili")
+            self.assertEqual(res["item_id"], "BV1DemoTest99")
+            self.assertEqual(res["author"], "测试UP主")
+            self.assertEqual(res["title"], "测试主标题_P2_第二集")
+            self.assertEqual(res["strategy"], "bilibili_html5_native")
+            self.assertEqual(res["content_type"], "video")
+            self.assertEqual(seen_playurl_cids, ["222"])
+            self.assertEqual(seen_api_cookies, ["buvid3=B3_DEMO_INFOC; buvid4=B4_DEMO_VAL"] * 2)
+            self.assertEqual(len(seen_media_reqs), 2)
+            self.assertEqual(seen_media_reqs[1][1], "https://www.bilibili.com/")
+            self.assertIsNone(seen_media_reqs[1][2])
+            self.assertEqual(len(res["files"]), 1)
+            self.assertEqual(res["files"][0].read_bytes(), fake_mp4)
 
 
 if __name__ == "__main__":

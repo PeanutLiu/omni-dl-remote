@@ -35,6 +35,7 @@ OFFICIAL_PAGE_DOMAIN_SUFFIXES: tuple[str, ...] = (
     "xiaohongshu.com",
     "xiaohongshu.cn",
     "xhslink.com",
+    "rednote.com",  # 小红书国际版官方域名（含子域，如 www.rednote.com）
 )
 
 # 仅允许发送登录态 Cookie 的官方主站域名（严格排除 xhslink.com 短链与 CDN 域）
@@ -581,6 +582,22 @@ def _download_media(
     raise RuntimeError(f"小红书官方 CDN 全部候选下载失败: {last_err}")
 
 
+def _parse_initial_state_note(page_html: str, note_id: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
+    """从页面 HTML 的 window.__INITIAL_STATE__ 中提取并定位小红书笔记字典。"""
+    marker = re.search(r"window\.__INITIAL_STATE__\s*=\s*", page_html)
+    if not marker:
+        return None, "页面未包含 window.__INITIAL_STATE__（可能需要小红书登录 Cookie）"
+    brace = page_html.find("{", marker.end())
+    raw_obj = _extract_balanced_json(page_html, brace) if brace != -1 else None
+    if not raw_obj:
+        return None, "未能解析小红书 __INITIAL_STATE__ JSON"
+    state = json.loads(_replace_js_undefined(raw_obj))
+    note = _locate_note_dict(state, note_id=note_id)
+    if not note:
+        return None, "未找到小红书笔记数据（可能需登录 Cookie 或笔记不可见）"
+    return note, None
+
+
 def download_xiaohongshu(
     url: str,
     work_dir: Path,
@@ -611,45 +628,49 @@ def download_xiaohongshu(
     anon_opener = _build_opener(proxy=proxy, validator=is_official_xhs_page_url, kind="页面", cookiejar=None)
 
     canonical = normalize_xhs_url(resolved)
-    attempts = [canonical] + ([resolved] if resolved != canonical else [])
+    # 先尝试桌面 UA（保留带 Cookie 访问 xiaohongshu.com 桌面页的原路径）；
+    # 若跳到登录页（如 rednote.com/login）或未能定位笔记数据，则自动以手机 UA 重试。
+    attempts: list[tuple[str, bool]] = [(canonical, False), (canonical, True)]
+    if resolved != canonical:
+        attempts.extend([(resolved, True), (resolved, False)])
+
     page_html = ""
     final_url = canonical
+    note: dict[str, Any] | None = None
     last_err: Exception | None = None
-    for target in attempts:
+    for target, use_mobile in attempts:
         try:
             send_cookie = is_cookie_eligible_xhs_url(target)
             opener = page_opener if send_cookie else anon_opener
             req = urllib.request.Request(
                 target,
-                headers=_build_headers(referer="https://www.xiaohongshu.com/", allow_cookie=send_cookie),
+                headers=_build_headers(
+                    referer="https://www.xiaohongshu.com/",
+                    mobile=use_mobile,
+                    allow_cookie=send_cookie,
+                ),
             )
             with opener.open(req, timeout=20) as resp:
                 final_url = resp.geturl()
                 if not is_official_xhs_page_url(final_url):
                     raise OfficialDomainError(f"页面重定向偏离官方域: {final_url}")
                 body = resp.read(MAX_HTML_BYTES).decode("utf-8", errors="replace")
-            if "window.__INITIAL_STATE__" in body:
+            candidate_id = extract_xhs_note_id(final_url) or extract_xhs_note_id(target) or extract_xhs_note_id(resolved)
+            parsed_note, err_msg = _parse_initial_state_note(body, note_id=candidate_id)
+            if parsed_note:
                 page_html = body
+                note = parsed_note
                 break
-            last_err = RuntimeError("页面未包含 window.__INITIAL_STATE__（可能需要小红书登录 Cookie）")
+            last_err = RuntimeError(err_msg or "未找到小红书笔记数据（可能需登录 Cookie 或笔记不可见）")
         except OfficialDomainError:
             raise
         except Exception as exc:
             last_err = exc
 
-    if not page_html:
+    if not note:
         raise RuntimeError(f"抓取小红书页面失败: {last_err}")
 
-    marker = re.search(r"window\.__INITIAL_STATE__\s*=\s*", page_html)
-    brace = page_html.find("{", marker.end()) if marker else -1
-    raw_obj = _extract_balanced_json(page_html, brace) if brace != -1 else None
-    if not raw_obj:
-        raise RuntimeError("未能解析小红书 __INITIAL_STATE__ JSON")
-    state = json.loads(_replace_js_undefined(raw_obj))
-    resolved_id = extract_xhs_note_id(final_url)
-    note = _locate_note_dict(state, note_id=resolved_id)
-    if not note:
-        raise RuntimeError("未找到小红书笔记数据（可能需登录 Cookie 或笔记不可见）")
+    resolved_id = extract_xhs_note_id(final_url) or extract_xhs_note_id(resolved)
 
     raw_note_id = str(note.get("noteId") or note.get("id") or resolved_id or "xhs")
     note_id = re.sub(r"[^A-Za-z0-9_-]", "", raw_note_id) or "xhs"
@@ -660,7 +681,7 @@ def download_xiaohongshu(
     if not title:
         tm = re.search(r"<title[^>]*>([^<]+)</title>", page_html, re.IGNORECASE)
         if tm:
-            title = re.sub(r"\s*[-–|]\s*小红书\s*$", "", html.unescape(tm.group(1)).strip())
+            title = re.sub(r"\s*[-–|]\s*(?:小红书|rednote)\s*$", "", html.unescape(tm.group(1)).strip(), flags=re.IGNORECASE)
     title = title or f"xiaohongshu_{note_id}"
 
     user = note.get("user") if isinstance(note.get("user"), dict) else {}
@@ -686,7 +707,9 @@ def download_xiaohongshu(
     work_dir.mkdir(parents=True, exist_ok=True)
     # 媒体 CDN 下载绝不携带登录态 CookieJar
     media_opener = _build_opener(proxy=proxy, validator=is_official_xhs_media_url, kind="媒体", cookiejar=None)
-    referer = final_url if is_official_xhs_page_url(final_url) else "https://www.xiaohongshu.com/"
+    # xhscdn.com 会对非 xiaohongshu 主站 Referer（如 rednote.com）返回 403，
+    # 仅在最终页面为 HTTPS xiaohongshu 主站时沿用 final_url，否则回退官方主站 Referer
+    referer = final_url if is_cookie_eligible_xhs_url(final_url) else "https://www.xiaohongshu.com/"
 
     files: list[Path] = []
     role_hints: dict[Path, str] = {}

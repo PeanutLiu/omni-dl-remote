@@ -17,7 +17,9 @@ metadata:
 本地主机**不落地重型下载**。所有链接通过免密 SSH（主机别名由环境变量 `OMNI_VPS_HOST` 或本技能根目录 `.env` 提供）派发至远端 Linux VPS（默认 `/opt/omni-dl`）执行：
 
 1. 自动从整段 App 分享口令中提取真实 URL 并做公网防 SSRF 校验；
-2. 自动调度对应官方直连引擎下载（视频/音频/图文/实况图/文章与原图）；
+2. 自动调度对应官方直连引擎下载（视频/音频/图文/实况图/文章与原图）：
+   - **小红书（含国际版 `rednote.com`）**：内置原生解析器，桌面 UA 命中登录跳转页时自动回退手机 UA 解析笔记数据，严格隔离登录态 Cookie 仅发送至 `xiaohongshu.com`/`.cn` 且媒体请求固定使用官方主站 Referer；
+   - **B 站（防 412 原生回退）**：`yt-dlp`/`gallery-dl` 失败时，单条视频（含指定分 P）自动经 B 站官方接口获取匿名设备标识（`buvid3`/`buvid4`，非登录 Cookie）并走 `html5 playurl` 官方 CDN 回退下载；
 3. **完全不打包**：所有文件加统一前缀 `YYYYMMDD_HHMMSS_<平台>_<标题>_<短ID>` 直接散开平铺上传至 Google Drive 指定文件夹（默认 `MyDownloads`）；
 4. `rclone` 双因子校验（远端文件存在 + File ID 非空 + 字节数严格一致）通过后，立即彻底删除 VPS 临时目录（`vps_cleaned: true`）。
 
